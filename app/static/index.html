@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repair visit voice agent</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: #f3f5f4; color: #17211c; }
+  header { display: flex; gap: 16px; align-items: center; padding: 12px 20px; background: #12372a; color: #fff; }
+  header h1 { font-size: 17px; margin: 0; flex: 1; }
+  main { display: grid; grid-template-columns: 270px minmax(320px, 1fr) minmax(360px, 1.2fr); gap: 14px; padding: 14px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  section { background: #fff; border: 1px solid #dde3e0; border-radius: 10px; padding: 12px; min-width: 0; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #5b6b63; margin: 0 0 10px; }
+  button { font: inherit; border: 1px solid #c4cfc9; background: #fff; border-radius: 7px; padding: 6px 12px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #12372a; }
+  button:disabled { opacity: .4; cursor: default; }
+  .visit { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #eef1ef; }
+  .visit div { flex: 1; } .visit small { color: #5b6b63; display: block; }
+  #chat { height: 420px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 85%; padding: 8px 11px; border-radius: 11px; white-space: pre-line; }
+  .agent { background: #e9f2ed; align-self: flex-start; }
+  .customer { background: #12372a; color: #fff; align-self: flex-end; }
+  .system { align-self: center; color: #7a4b00; background: #fff4d9; font-size: 13px; text-align: center; }
+  .controls { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  #text { flex: 1; min-width: 160px; font: inherit; padding: 6px 10px; border: 1px solid #c4cfc9; border-radius: 7px; }
+  .key { font-weight: 700; width: 46px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; table-layout: fixed; }
+  th, td { border: 1px solid #dde3e0; padding: 6px; text-align: left; vertical-align: top; }
+  .confirmed { background: #dcefe3; } .tentative { background: #fff4d9; }
+  .handoff { border-left: 3px solid #c2410c; padding: 4px 0 8px 10px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Repair visit voice agent · <span id="date"></span></h1>
+  <span id="mode"></span>
+  <label><input type="checkbox" id="speak" checked> Speak</label>
+  <button id="reset">Reset data</button>
+</header>
+<main>
+  <section>
+    <h2>Calls to make</h2>
+    <div id="visits"></div>
+    <button id="waitlist" style="margin-top:10px;width:100%">Call next waiting customer</button>
+  </section>
+  <section>
+    <h2 id="title">Phone</h2>
+    <div id="chat"></div>
+    <div class="controls" id="keys"></div>
+    <div class="controls">
+      <select id="lang" aria-label="Speech language"><option value="en-IN">English</option><option value="hi-IN">हिन्दी</option></select>
+      <button id="mic">🎤 Speak</button>
+      <input id="text" placeholder="…or type what the customer says">
+      <button id="send">Send</button>
+    </div>
+  </section>
+  <section>
+    <h2>Tomorrow's schedule</h2>
+    <div id="schedule"></div>
+    <h2 style="margin-top:18px">Waiting for a person</h2>
+    <div id="handoffs"></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let thread = null, waiting = null, busy = false, slots = [];
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function button(label, onclick, cls) {
+  const b = el('button', label, cls);
+  b.onclick = onclick;
+  return b;
+}
+function add(who, text) {
+  $('chat').append(el('div', text, 'msg ' + who));
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+function say(line) {
+  add('agent', line);
+  if (!$('speak').checked || !window.speechSynthesis) return;
+  for (const part of line.split(/\n| \/ /)) {
+    const u = new SpeechSynthesisUtterance(part);
+    u.lang = /[\u0900-\u097F]/.test(part) ? 'hi-IN' : 'en-IN';
+    speechSynthesis.speak(u);
+  }
+}
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} :
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || 'Server error, check the terminal');
+  return data;
+}
+function setControls() {
+  const on = waiting === 'customer' && !busy;
+  for (const id of ['mic', 'send', 'text']) $(id).disabled = !on;
+  for (const b of $('keys').children) b.disabled = !on;
+}
+async function run(work) {
+  if (busy) return;
+  busy = true; setControls();
+  try { await work(); } catch (error) { add('system', error.message); }
+  busy = false; setControls();
+  await refresh();
+}
+function handle(result) {
+  thread = result.thread_id;
+  waiting = result.waiting_for;
+  result.say.forEach(say);
+  if (waiting === 'human') add('system', 'Handed to a person: ' + result.reason);
+  else if (!waiting) add('system', `${result.decision}: ${result.reason}`);
+}
+function start(visit_id, label) {
+  run(async () => {
+    window.speechSynthesis && speechSynthesis.cancel();
+    $('chat').textContent = '';
+    $('title').textContent = 'Phone · ' + label;
+    handle(await api('/api/call', { visit_id }));
+  });
+}
+function answer(text) {
+  if (waiting !== 'customer') return;
+  run(async () => {
+    window.speechSynthesis && speechSynthesis.cancel();
+    add('customer', text || '(no answer)');
+    handle(await api('/api/reply', { thread_id: thread, text }));
+  });
+}
+async function refresh() {
+  const data = await api('/api/overview');
+  slots = data.slots;
+  $('date').textContent = data.date;
+  $('mode').textContent = 'mode: ' + data.mode;
+
+  $('visits').replaceChildren(...data.visits.map(v => {
+    const row = el('div', '', 'visit'), info = el('div', v.name);
+    info.append(el('small', `${v.appliance} · ${v.waiting_status || v.status}`));
+    row.append(info);
+    if (!v.waiting_status) {
+      const b = button('Call', () => start(v.id, v.name));
+      b.disabled = v.status !== 'pending';
+      row.append(b);
+    }
+    return row;
+  }));
+
+  const table = el('table'), head = el('tr');
+  head.append(el('th', 'Technician'), ...data.slots.map(s => el('th', s)));
+  table.append(head);
+  for (const tech of data.technicians) {
+    const row = el('tr');
+    row.append(el('th', tech));
+    for (const slot of data.slots) {
+      const job = data.schedule.find(j => j.technician === tech && j.slot === slot);
+      const cell = el('td', job ? job.customer : 'free', job ? job.status : '');
+      if (job) cell.title = job.reason;
+      row.append(cell);
+    }
+    table.append(row);
+  }
+  $('schedule').replaceChildren(table);
+
+  $('handoffs').replaceChildren(...data.handoffs.map(h => {
+    const box = el('div', `${h.name}: ${h.reason}`, 'handoff');
+    if (h.blocking) {
+      const bar = el('div', '', 'controls'), pick = el('select');
+      pick.append(...slots.map(s => el('option', s)));
+      const resolve = (action, slot) => run(async () => {
+        const result = await api('/api/human', { thread_id: h.thread_id, action, slot });
+        add('system', `${h.name}: ${result.reason}`);
+      });
+      bar.append(pick, button('Book', () => resolve('book', pick.value)),
+                 button('Release', () => resolve('release')), button('Keep', () => resolve('keep')));
+      box.append(bar);
+    }
+    return box;
+  }));
+  if (!data.handoffs.length) $('handoffs').textContent = 'Nothing right now.';
+}
+
+for (const k of ['1', '2', '3', '7']) $('keys').append(button(k, () => answer(k), 'key'));
+$('keys').append(button('No answer', () => answer('')));
+$('send').onclick = () => { const t = $('text').value.trim(); if (t) { $('text').value = ''; answer(t); } };
+$('text').onkeydown = e => { if (e.key === 'Enter') $('send').click(); };
+$('waitlist').onclick = () => start(null, 'waiting list');
+$('reset').onclick = () => run(async () => {
+  await api('/api/reset', {});
+  thread = waiting = null;
+  $('chat').textContent = '';
+});
+$('mic').onclick = () => {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) return add('system', 'Speech recognition needs Chrome or Edge. Please type instead.');
+  window.speechSynthesis && speechSynthesis.cancel();
+  const rec = new Recognition();
+  rec.lang = $('lang').value;
+  rec.onresult = e => answer(e.results[0][0].transcript);
+  rec.onerror = e => add('system', 'Microphone: ' + e.error);
+  rec.onend = () => { $('mic').textContent = '🎤 Speak'; };
+  $('mic').textContent = 'Listening…';
+  rec.start();
+};
+setControls();
+refresh().catch(error => add('system', error.message));
+</script>
+</body>
+</html>
