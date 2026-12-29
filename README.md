@@ -16,7 +16,7 @@ All data is mock data. The call is simulated (terminal or browser voice); no rea
 
 ## Demo video and LangSmith traces
 
-- Demo video (3 minutes): ADD LINK
+- Demo video (3 minutes): https://drive.google.com/file/d/138fGGREpDpq87jM6h6kV6BjLeiKIa3St/view?usp=sharing
 - Successful trace: ADD LINK
 - Failed trace (deliberately wrong model name): ADD LINK
 
